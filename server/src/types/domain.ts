@@ -1,7 +1,6 @@
-export type ProjectSourceType = 'upload' | 'url';
+export type JobSourceType = 'upload' | 'url';
 
-export type ProjectStatus =
-  | 'pending_upload'
+export type JobStatus =
   | 'queued'
   | 'downloading'
   | 'probing'
@@ -46,46 +45,15 @@ export interface SubtitleCue {
   text: string;
 }
 
-export interface ProjectRecord {
-  id: string;
-  user_id: string;
-  title: string;
-  source_type: ProjectSourceType;
-  source_url: string | null;
-  storage_path: string | null;
-  original_filename: string | null;
-  mime_type: string | null;
-  file_size_bytes: number | null;
-  duration_seconds: number | null;
-  width: number | null;
-  height: number | null;
-  fps: number | null;
-  has_audio: boolean;
-  thumbnail_path: string | null;
-  status: ProjectStatus;
-  progress: number;
-  status_message: string | null;
-  error_message: string | null;
-  analysis_job_id: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface TranscriptRecord {
-  id: string;
-  project_id: string;
-  user_id: string;
+export interface TranscriptData {
   language: string | null;
   provider: string;
-  full_text: string;
+  fullText: string;
   segments: TranscriptSegment[];
-  created_at: string;
 }
 
-export interface ClipRecord {
+export interface ClipItemRecord {
   id: string;
-  project_id: string;
-  user_id: string;
   title: string;
   description: string;
   hook_explanation: string;
@@ -97,27 +65,47 @@ export interface ClipRecord {
   resolution: ExportResolution;
   captions_enabled: boolean;
   subtitles: SubtitleCue[];
-  thumbnail_path: string | null;
+  thumbnail_filename: string | null;
   status: ClipStatus;
   render_progress: number;
-  render_job_id: string | null;
   render_error: string | null;
-  output_path_subtitled: string | null;
-  output_path_clean: string | null;
-  output_srt_path: string | null;
+  output_clean_filename: string | null;
+  output_subtitled_filename: string | null;
+  output_srt_filename: string | null;
   output_size_bytes: number | null;
   rendered_at: string | null;
-  created_at: string;
-  updated_at: string;
 }
 
-export interface UserSettingsRecord {
-  user_id: string;
+export interface VideoJobRecord {
+  id: string;
+  access_token: string;
+  title: string;
+  source_type: JobSourceType;
+  source_url: string | null;
+  source_filename: string | null;
+  original_filename: string | null;
+  mime_type: string | null;
+  file_size_bytes: number | null;
+  duration_seconds: number | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  has_audio: boolean;
+  thumbnail_filename: string | null;
+  status: JobStatus;
+  progress: number;
+  status_message: string | null;
+  error_message: string | null;
   default_aspect_ratio: AspectRatio;
   default_resolution: ExportResolution;
   default_captions_enabled: boolean;
-  theme: 'light' | 'dark';
-  updated_at: string;
+  transcript: TranscriptData | null;
+  clips: ClipItemRecord[];
+  created_at: number;
+  updated_at: number;
+  last_accessed_at: number;
+  last_downloaded_at: number | null;
+  expires_at: number;
 }
 
 export interface VideoProbeInfo {

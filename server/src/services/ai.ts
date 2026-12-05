@@ -90,12 +90,27 @@ async function transcribeWithOpenAICompatible(
   let segCounter = 1;
 
   for (const chunk of chunks) {
-    const response = (await client.audio.transcriptions.create({
-      file: fs.createReadStream(chunk.filePath),
-      model,
-      response_format: 'verbose_json',
-      timestamp_granularities: ['segment', 'word'],
-    })) as unknown as VerboseWhisperResponse;
+    let response: VerboseWhisperResponse;
+    try {
+      response = (await client.audio.transcriptions.create({
+        file: fs.createReadStream(chunk.filePath),
+        model,
+        response_format: 'verbose_json',
+        timestamp_granularities: ['segment', 'word'],
+      })) as unknown as VerboseWhisperResponse;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (msg.includes('timestamp_granularities') || msg.includes('word')) {
+        response = (await client.audio.transcriptions.create({
+          file: fs.createReadStream(chunk.filePath),
+          model,
+          response_format: 'verbose_json',
+          timestamp_granularities: ['segment'],
+        })) as unknown as VerboseWhisperResponse;
+      } else {
+        throw err;
+      }
+    }
 
     if (!detectedLanguage && response.language) {
       detectedLanguage = response.language;
@@ -195,6 +210,26 @@ async function uploadFileToGemini(filePath: string, mimeType: string, apiKey: st
     throw new Error('Gemini upload response missing file uri/name.');
   }
 
+  // Wait for Gemini file state to become ACTIVE before calling generateContent
+  let state = json.file.state || 'ACTIVE';
+  const deadline = Date.now() + 45_000;
+  while (state === 'PROCESSING' && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const statusRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/${json.file.name}?key=${encodeURIComponent(apiKey)}`,
+    );
+    if (statusRes.ok) {
+      const statusJson = (await statusRes.json()) as {
+        state?: string;
+        file?: { state?: string };
+      };
+      state = statusJson.state || statusJson.file?.state || 'ACTIVE';
+    }
+  }
+  if (state === 'FAILED') {
+    throw new Error('Gemini file processing failed for extracted audio chunk.');
+  }
+
   return { uri: json.file.uri, name: json.file.name };
 }
 
@@ -205,16 +240,119 @@ async function deleteGeminiFile(fileName: string, apiKey: string): Promise<void>
   ).catch(() => undefined);
 }
 
+interface GeminiCandidateResponse {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{ text?: string; thought?: boolean }>;
+    };
+    finishReason?: string;
+  }>;
+}
+
+function extractGeminiText(data: GeminiCandidateResponse): string {
+  const parts = data.candidates?.[0]?.content?.parts || [];
+  const textParts = parts
+    .filter((p) => !p.thought && typeof p.text === 'string')
+    .map((p) => p.text!);
+  if (textParts.length > 0) {
+    return textParts.join('\n').trim();
+  }
+  const fallback = parts.find((p) => typeof p.text === 'string')?.text;
+  return (fallback || '{}').trim();
+}
+
+function parseJsonSafe(raw: string): unknown {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned || '{}');
+}
+
+function parseTimestampValue(val: unknown): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric)) return numeric;
+    const parts = trimmed.split(':').map(Number);
+    if (parts.length === 2 && parts.every(Number.isFinite)) {
+      return parts[0]! * 60 + parts[1]!;
+    }
+    if (parts.length === 3 && parts.every(Number.isFinite)) {
+      return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
+    }
+  }
+  return Number.NaN;
+}
+
+const coercedTimestamp = z.preprocess(parseTimestampValue, z.number().nonnegative());
+
 const geminiTranscriptSchema = z.object({
   language: z.string().nullable().optional(),
   segments: z.array(
     z.object({
-      start: z.number().nonnegative(),
-      end: z.number().positive(),
+      start: coercedTimestamp,
+      end: coercedTimestamp,
       text: z.string(),
     }),
   ),
 });
+
+const geminiTranscriptResponseSchema = {
+  type: 'OBJECT',
+  properties: {
+    language: { type: 'STRING', nullable: true },
+    segments: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          start: { type: 'NUMBER' },
+          end: { type: 'NUMBER' },
+          text: { type: 'STRING' },
+        },
+        required: ['start', 'end', 'text'],
+      },
+    },
+  },
+  required: ['segments'],
+};
+
+const geminiHookResponseSchema = {
+  type: 'OBJECT',
+  properties: {
+    clips: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          title: { type: 'STRING' },
+          start_time: { type: 'NUMBER' },
+          end_time: { type: 'NUMBER' },
+          description: { type: 'STRING' },
+          hook_explanation: { type: 'STRING' },
+          category: {
+            type: 'STRING',
+            enum: ['hook', 'conversation', 'funny', 'emotional', 'surprising', 'reaction', 'insight'],
+          },
+          score: { type: 'INTEGER' },
+        },
+        required: [
+          'title',
+          'start_time',
+          'end_time',
+          'description',
+          'hook_explanation',
+          'category',
+          'score',
+        ],
+      },
+    },
+  },
+  required: ['clips'],
+};
 
 async function transcribeWithGemini(chunks: AudioChunk[]): Promise<TranscriptionResult> {
   const env = getEnv();
@@ -227,7 +365,9 @@ async function transcribeWithGemini(chunks: AudioChunk[]): Promise<Transcription
   for (const chunk of chunks) {
     const uploaded = await uploadFileToGemini(chunk.filePath, 'audio/mpeg', apiKey);
     try {
-      const prompt = `Transcribe all spoken speech in this audio clip accurately with timestamps in seconds (0 to ${chunk.durationSeconds.toFixed(1)}). Return strict JSON: {"language": "en", "segments": [{"start": 0.0, "end": 4.2, "text": "..."}]}. Do not invent speech if silent.`;
+      const prompt = `Transcribe all spoken speech in this audio clip accurately.
+Split the transcript into concise natural phrase or sentence segments (roughly 2 to 6 seconds each) with accurate decimal timestamps in seconds (e.g. 1.4, 4.8) between 0 and ${chunk.durationSeconds.toFixed(1)}.
+Return JSON matching the schema. Do not invent speech if the audio is silent.`;
       const genRes = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
@@ -246,6 +386,7 @@ async function transcribeWithGemini(chunks: AudioChunk[]): Promise<Transcription
             generationConfig: {
               temperature: 0.1,
               responseMimeType: 'application/json',
+              responseSchema: geminiTranscriptResponseSchema,
             },
           }),
         },
@@ -255,11 +396,9 @@ async function transcribeWithGemini(chunks: AudioChunk[]): Promise<Transcription
         throw new Error(`Gemini transcription failed (HTTP ${genRes.status}): ${await genRes.text()}`);
       }
 
-      const data = (await genRes.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      const rawJsonText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-      const parsed = geminiTranscriptSchema.parse(JSON.parse(rawJsonText));
+      const data = (await genRes.json()) as GeminiCandidateResponse;
+      const rawJsonText = extractGeminiText(data);
+      const parsed = geminiTranscriptSchema.parse(parseJsonSafe(rawJsonText));
 
       if (!language && parsed.language) language = parsed.language;
 
@@ -328,7 +467,27 @@ function buildHookDetectionPrompt(
   const minClipSeconds = videoDurationSeconds < 20 ? 3 : 8;
   const maxClipSeconds = Math.min(90, Math.max(15, Math.floor(videoDurationSeconds * 0.85)));
 
-  const formattedTranscript = segments
+  // For very long videos (>400 segments), coalesce adjacent segments into ~12s blocks to fit token limits cleanly
+  let promptSegments = segments;
+  if (segments.length > 400) {
+    const grouped: TranscriptSegment[] = [];
+    let current: TranscriptSegment | null = null;
+    for (const seg of segments) {
+      if (!current) {
+        current = { ...seg };
+      } else if (seg.end - current.start <= 12 && current.text.length + seg.text.length < 320) {
+        current.end = seg.end;
+        current.text = `${current.text} ${seg.text}`.trim();
+      } else {
+        grouped.push(current);
+        current = { ...seg };
+      }
+    }
+    if (current) grouped.push(current);
+    promptSegments = grouped;
+  }
+
+  const formattedTranscript = promptSegments
     .map((s) => `[${s.start.toFixed(2)}s - ${s.end.toFixed(2)}s] ${s.text}`)
     .join('\n');
 
@@ -498,6 +657,7 @@ export async function detectHooksFromTranscript(
           generationConfig: {
             temperature: 0.2,
             responseMimeType: 'application/json',
+            responseSchema: geminiHookResponseSchema,
           },
         }),
       },
@@ -506,13 +666,11 @@ export async function detectHooksFromTranscript(
     if (!res.ok) {
       throw new Error(`Gemini hook analysis failed (HTTP ${res.status}): ${await res.text()}`);
     }
-    const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    rawJsonText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+    const data = (await res.json()) as GeminiCandidateResponse;
+    rawJsonText = extractGeminiText(data);
   }
 
-  const parsedJson = JSON.parse(rawJsonText) as unknown;
+  const parsedJson = parseJsonSafe(rawJsonText);
   const clips = validateAndNormalizeDetectedClips(parsedJson, segments, videoDurationSeconds);
 
   if (clips.length === 0) {

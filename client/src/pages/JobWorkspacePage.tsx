@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowLeft,
@@ -11,6 +11,7 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { ClipEditorDialog } from '@/components/ClipEditorDialog';
 import { Badge } from '@/components/ui/badge';
@@ -20,25 +21,25 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Progress } from '@/components/ui/progress';
 import { Select } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { useAuth } from '@/context/AuthContext';
 import {
+  deleteJobWorkspace,
   downloadClipBundle,
-  downloadSingleClip,
-  getProjectDetail,
+  getJobDetail,
   renderBatchClips,
   renderSingleClip,
-  startProjectAnalysis,
+  resolveApiUrl,
+  retryJobAnalysis,
+  triggerSingleClipDownload,
 } from '@/lib/api';
 import { formatDuration, formatTimestamp } from '@/lib/utils';
 import type {
   AspectRatio,
   ClipItem,
   ExportResolution,
-  ProjectItem,
-  TranscriptItem,
+  VideoJobItem,
 } from '@/types/api';
 
-const ACTIVE_PROJECT_STATUSES = new Set([
+const ACTIVE_JOB_STATUSES = new Set([
   'queued',
   'downloading',
   'probing',
@@ -55,13 +56,11 @@ const STAGE_STEPS = [
   { key: 'analyzing', label: 'Detect hooks' },
 ];
 
-export function ProjectDetailPage() {
+export function JobWorkspacePage() {
   const { id } = useParams<{ id: string }>();
-  const { user, loading: authLoading } = useAuth();
+  const navigate = useNavigate();
 
-  const [project, setProject] = useState<ProjectItem | null>(null);
-  const [transcript, setTranscript] = useState<TranscriptItem | null>(null);
-  const [clips, setClips] = useState<ClipItem[]>([]);
+  const [job, setJob] = useState<VideoJobItem | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -73,47 +72,51 @@ export function ProjectDetailPage() {
   const [batchBusy, setBatchBusy] = useState(false);
   const [bundleBusy, setBundleBusy] = useState<'subtitled' | 'clean' | null>(null);
   const [retrying, setRetrying] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const [showTranscript, setShowTranscript] = useState(false);
-  const [editingClip, setEditingClip] = useState<ClipItem | null>(null);
+  const [editingClipId, setEditingClipId] = useState<string | null>(null);
 
-  const loadProject = useCallback(async () => {
-    if (!id || !user) {
+  const loadJob = useCallback(async () => {
+    if (!id) {
       setLoading(false);
       return;
     }
     try {
-      const data = await getProjectDetail(id);
-      setProject(data.project);
-      setTranscript(data.transcript);
-      setClips(data.clips);
+      const data = await getJobDetail(id);
+      setJob(data);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load project.');
+      setError(err instanceof Error ? err.message : 'Failed to load video session.');
     } finally {
       setLoading(false);
     }
-  }, [id, user]);
+  }, [id]);
 
   useEffect(() => {
-    if (!authLoading) {
-      void loadProject();
-    }
-  }, [authLoading, loadProject]);
+    void loadJob();
+  }, [loadJob]);
+
+  const clips = useMemo(() => job?.clips ?? [], [job]);
+
+  const editingClip = useMemo(
+    () => clips.find((c) => c.id === editingClipId) ?? null,
+    [clips, editingClipId],
+  );
 
   const shouldPoll = useMemo(() => {
-    if (!project) return false;
-    if (ACTIVE_PROJECT_STATUSES.has(project.status)) return true;
-    return clips.some((c) => c.status === 'queued' || c.status === 'rendering');
-  }, [project, clips]);
+    if (!job) return false;
+    if (ACTIVE_JOB_STATUSES.has(job.status)) return true;
+    return job.clips.some((c) => c.status === 'queued' || c.status === 'rendering');
+  }, [job]);
 
   useEffect(() => {
     if (!shouldPoll) return;
     const timer = setInterval(() => {
-      void loadProject();
+      void loadJob();
     }, 1500);
     return () => clearInterval(timer);
-  }, [shouldPoll, loadProject]);
+  }, [shouldPoll, loadJob]);
 
   const toggleSelect = (clipId: string) => {
     setSelectedIds((prev) => {
@@ -137,17 +140,26 @@ export function ProjectDetailPage() {
     [clips, selectedIds],
   );
   const allSelectedRendered =
-    selectedClips.length > 0 && selectedClips.every((c) => c.status === 'ready' && c.output_path_clean);
+    selectedClips.length > 0 &&
+    selectedClips.every((c) => c.status === 'ready' && Boolean(c.output_clean_filename));
   const anySelectedHasSubtitles =
-    selectedClips.length > 0 && selectedClips.every((c) => Boolean(c.output_path_subtitled));
+    selectedClips.length > 0 && selectedClips.some((c) => Boolean(c.output_subtitled_filename));
+
+  const updateClipInState = (updated: ClipItem) => {
+    setJob((prev) =>
+      prev
+        ? { ...prev, clips: prev.clips.map((c) => (c.id === updated.id ? { ...c, ...updated } : c)) }
+        : prev,
+    );
+  };
 
   const handleRetryAnalysis = async () => {
-    if (!project) return;
+    if (!job) return;
     setActionError(null);
     setRetrying(true);
     try {
-      const res = await startProjectAnalysis(project.id);
-      setProject(res.project);
+      const updated = await retryJobAnalysis(job.id);
+      setJob(updated);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to retry analysis.');
     } finally {
@@ -155,29 +167,50 @@ export function ProjectDetailPage() {
     }
   };
 
+  const handleDeleteWorkspace = async () => {
+    if (!job) return;
+    if (!window.confirm('Delete temporary source video and all generated clips now?')) return;
+    setDeleting(true);
+    try {
+      await deleteJobWorkspace(job.id);
+      navigate('/');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to delete temporary files.');
+      setDeleting(false);
+    }
+  };
+
   const handleRenderSingle = async (clipId: string) => {
+    if (!job) return;
     setActionError(null);
     try {
-      const updated = await renderSingleClip(clipId);
-      setClips((prev) => prev.map((c) => (c.id === updated.id ? { ...c, ...updated } : c)));
+      const updated = await renderSingleClip(job.id, clipId);
+      updateClipInState(updated);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to queue render.');
     }
   };
 
   const handleRenderBatch = async () => {
-    if (selectedIds.size === 0) return;
+    if (!job || selectedIds.size === 0) return;
     setActionError(null);
     setBatchBusy(true);
     try {
-      const updatedList = await renderBatchClips({
+      const updatedList = await renderBatchClips(job.id, {
         clipIds: [...selectedIds],
         aspect_ratio: batchRatio,
         resolution: batchResolution,
         captions_enabled: batchCaptions,
       });
       const map = new Map(updatedList.map((c) => [c.id, c]));
-      setClips((prev) => prev.map((c) => (map.has(c.id) ? { ...c, ...map.get(c.id)! } : c)));
+      setJob((prev) =>
+        prev
+          ? {
+              ...prev,
+              clips: prev.clips.map((c) => (map.has(c.id) ? { ...c, ...map.get(c.id)! } : c)),
+            }
+          : prev,
+      );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to start batch render.');
     } finally {
@@ -186,11 +219,11 @@ export function ProjectDetailPage() {
   };
 
   const handleBundleDownload = async (variant: 'subtitled' | 'clean') => {
-    if (selectedIds.size === 0) return;
+    if (!job || selectedIds.size === 0) return;
     setActionError(null);
     setBundleBusy(variant);
     try {
-      await downloadClipBundle([...selectedIds], variant);
+      await downloadClipBundle(job.id, [...selectedIds], variant);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to download ZIP archive.');
     } finally {
@@ -198,90 +231,78 @@ export function ProjectDetailPage() {
     }
   };
 
-  const handleDownloadOne = async (clipId: string, variant: 'subtitled' | 'clean' | 'srt') => {
+  const handleDownloadOne = (clipId: string, variant: 'subtitled' | 'clean' | 'srt') => {
+    if (!job) return;
     setActionError(null);
     try {
-      await downloadSingleClip(clipId, variant);
+      triggerSingleClipDownload(job.id, clipId, variant);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Download failed.');
     }
   };
 
-  if (!authLoading && !user) {
-    return (
-      <div className="mx-auto max-w-4xl px-4 py-12">
-        <Card>
-          <CardContent className="flex items-center justify-between p-6">
-            <p className="text-sm text-muted-foreground">Please sign in to access this project.</p>
-            <Link to="/auth">
-              <Button size="sm">Sign in</Button>
-            </Link>
-          </CardContent>
-        </Card>
-      </div>
-    );
-  }
-
   if (loading) {
     return (
       <div className="mx-auto max-w-5xl px-4 py-10 text-xs text-muted-foreground">
-        Loading project...
+        Loading video session...
       </div>
     );
   }
 
-  if (error || !project) {
+  if (error || !job) {
     return (
       <div className="mx-auto max-w-4xl px-4 py-10 space-y-4">
         <Link to="/" className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
           <ArrowLeft className="h-3.5 w-3.5" />
-          Back to home
+          Upload another video
         </Link>
         <div className="rounded-md border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
-          {error || 'Project not found.'}
+          {error || 'Temporary video session not found or already cleaned up.'}
         </div>
       </div>
     );
   }
 
-  const isAnalyzing = ACTIVE_PROJECT_STATUSES.has(project.status);
+  const isAnalyzing = ACTIVE_JOB_STATUSES.has(job.status);
+  const minsLeft = Math.max(1, Math.round((job.expires_at - Date.now()) / 60000));
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6">
-      {/* Top Breadcrumb & Project Metadata */}
+      {/* Top Header */}
       <div className="flex flex-col gap-3 border-b pb-5 sm:flex-row sm:items-center sm:justify-between">
         <div className="space-y-1">
           <Link
-            to="/projects"
+            to="/"
             className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
           >
             <ArrowLeft className="h-3 w-3" />
-            Projects
+            New Video
           </Link>
           <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-semibold tracking-tight">{project.title}</h1>
+            <h1 className="text-xl font-semibold tracking-tight">{job.title}</h1>
             <Badge
               variant={
-                project.status === 'ready'
+                job.status === 'ready'
                   ? 'success'
-                  : project.status === 'failed'
+                  : job.status === 'failed'
                     ? 'destructive'
                     : 'secondary'
               }
             >
-              {project.status}
+              {job.status}
             </Badge>
           </div>
           <p className="text-xs text-muted-foreground">
-            {project.source_type === 'url' ? project.source_url : project.original_filename}
-            {project.duration_seconds ? ` · ${formatDuration(project.duration_seconds)}` : ''}
-            {project.width && project.height ? ` · ${project.width}x${project.height}` : ''}
-            {project.fps ? ` · ${project.fps} fps` : ''}
+            {job.source_type === 'url' ? job.source_url : job.original_filename}
+            {job.duration_seconds ? ` · ${formatDuration(job.duration_seconds)}` : ''}
+            {job.width && job.height ? ` · ${job.width}x${job.height}` : ''}
+            {job.fps ? ` · ${job.fps} fps` : ''}
+            {` · auto-deletes in ~${minsLeft}m`}
           </p>
         </div>
 
         <div className="flex items-center gap-2">
-          {transcript && (
+          {job.transcript && (
             <Button
               type="button"
               variant="outline"
@@ -292,16 +313,27 @@ export function ProjectDetailPage() {
               {showTranscript ? 'Hide Transcript' : 'View Transcript'}
             </Button>
           )}
-          {(project.status === 'failed' || project.status === 'pending_upload') && (
+          {job.status === 'failed' && (
             <Button type="button" size="sm" disabled={retrying} onClick={() => void handleRetryAnalysis()}>
               <RefreshCw className="h-3.5 w-3.5" />
               {retrying ? 'Queueing...' : 'Retry Analysis'}
             </Button>
           )}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={deleting}
+            onClick={() => void handleDeleteWorkspace()}
+            title="Delete temporary files immediately"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Clear Files
+          </Button>
         </div>
       </div>
 
-      {/* Analysis Progress State */}
+      {/* Analysis Progress */}
       {isAnalyzing && (
         <Card className="mt-6">
           <CardContent className="space-y-4 p-5">
@@ -309,19 +341,19 @@ export function ProjectDetailPage() {
               <div className="flex items-center gap-2">
                 <Loader2 className="h-4 w-4 animate-spin text-foreground" />
                 <span className="text-sm font-medium">
-                  {project.status_message || 'Analyzing video...'}
+                  {job.status_message || 'Analyzing video...'}
                 </span>
               </div>
               <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                {project.progress}%
+                {job.progress}%
               </span>
             </div>
 
-            <Progress value={project.progress} />
+            <Progress value={job.progress} />
 
             <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-5">
               {STAGE_STEPS.map((step, idx) => {
-                const currentIdx = STAGE_STEPS.findIndex((s) => s.key === project.status);
+                const currentIdx = STAGE_STEPS.findIndex((s) => s.key === job.status);
                 const done = currentIdx > idx;
                 const current = currentIdx === idx;
                 return (
@@ -344,14 +376,14 @@ export function ProjectDetailPage() {
         </Card>
       )}
 
-      {/* Project Error Banner */}
-      {project.status === 'failed' && project.error_message && (
+      {/* Error State */}
+      {job.status === 'failed' && job.error_message && (
         <div className="mt-6 flex items-start justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
           <div className="flex items-start gap-2.5">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
             <div>
               <p className="font-medium">Analysis failed</p>
-              <p className="mt-0.5 text-xs">{project.error_message}</p>
+              <p className="mt-0.5 text-xs">{job.error_message}</p>
             </div>
           </div>
           <Button type="button" variant="outline" size="sm" disabled={retrying} onClick={() => void handleRetryAnalysis()}>
@@ -366,21 +398,21 @@ export function ProjectDetailPage() {
         </div>
       )}
 
-      {/* Optional Transcript Drawer */}
-      {showTranscript && transcript && (
+      {/* Transcript Drawer */}
+      {showTranscript && job.transcript && (
         <Card className="mt-5">
           <CardContent className="p-4 space-y-2">
             <div className="flex items-center justify-between border-b pb-2">
               <span className="text-xs font-semibold">
-                Speech Transcript ({transcript.provider}
-                {transcript.language ? ` · ${transcript.language}` : ''})
+                Speech Transcript ({job.transcript.provider}
+                {job.transcript.language ? ` · ${job.transcript.language}` : ''})
               </span>
               <span className="text-xs text-muted-foreground">
-                {transcript.segments.length} segments
+                {job.transcript.segments.length} segments
               </span>
             </div>
             <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1 text-xs">
-              {transcript.segments.map((seg) => (
+              {job.transcript.segments.map((seg) => (
                 <div key={seg.id} className="grid grid-cols-[72px_1fr] gap-2">
                   <span className="font-mono text-muted-foreground tabular-nums">
                     {formatTimestamp(seg.start)}
@@ -393,10 +425,9 @@ export function ProjectDetailPage() {
         </Card>
       )}
 
-      {/* Detected Clips List */}
-      {project.status === 'ready' && (
+      {/* Detected Clips */}
+      {job.status === 'ready' && (
         <section className="mt-6 space-y-4">
-          {/* Batch Selection & Export Controls */}
           <div className="flex flex-col gap-3 rounded-md border bg-card p-3.5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-3">
               <Checkbox
@@ -481,7 +512,7 @@ export function ProjectDetailPage() {
           {clips.length === 0 ? (
             <Card>
               <CardContent className="p-6 text-center text-xs text-muted-foreground">
-                No clips were detected for this project.
+                No clips were detected for this video.
               </CardContent>
             </Card>
           ) : (
@@ -489,12 +520,12 @@ export function ProjectDetailPage() {
               {clips.map((clip) => {
                 const isRendering = clip.status === 'queued' || clip.status === 'rendering';
                 const clipDuration = clip.end_time - clip.start_time;
+                const thumbSrc = resolveApiUrl(clip.thumbnail_url);
 
                 return (
                   <Card key={clip.id}>
                     <CardContent className="p-4">
                       <div className="flex flex-col gap-4 sm:flex-row">
-                        {/* Selection + Thumbnail */}
                         <div className="flex items-start gap-3">
                           <Checkbox
                             checked={selectedIds.has(clip.id)}
@@ -505,13 +536,13 @@ export function ProjectDetailPage() {
 
                           <button
                             type="button"
-                            onClick={() => setEditingClip(clip)}
+                            onClick={() => setEditingClipId(clip.id)}
                             className="group relative h-24 w-36 shrink-0 overflow-hidden rounded border bg-muted text-left"
                             title="Preview & edit clip"
                           >
-                            {clip.thumbnail_url ? (
+                            {thumbSrc ? (
                               <img
-                                src={clip.thumbnail_url}
+                                src={thumbSrc}
                                 alt={clip.title}
                                 className="h-full w-full object-cover"
                               />
@@ -526,7 +557,6 @@ export function ProjectDetailPage() {
                           </button>
                         </div>
 
-                        {/* Clip Details */}
                         <div className="min-w-0 flex-1 space-y-2">
                           <div className="flex flex-wrap items-start justify-between gap-2">
                             <div>
@@ -585,13 +615,12 @@ export function ProjectDetailPage() {
                             <p className="text-xs text-destructive">Render failed: {clip.render_error}</p>
                           )}
 
-                          {/* Actions */}
                           <div className="flex flex-wrap items-center gap-2 pt-1">
                             <Button
                               type="button"
                               variant="outline"
                               size="sm"
-                              onClick={() => setEditingClip(clip)}
+                              onClick={() => setEditingClipId(clip.id)}
                             >
                               <Play className="h-3.5 w-3.5" />
                               Preview
@@ -601,7 +630,7 @@ export function ProjectDetailPage() {
                               type="button"
                               variant="outline"
                               size="sm"
-                              onClick={() => setEditingClip(clip)}
+                              onClick={() => setEditingClipId(clip.id)}
                             >
                               <SlidersHorizontal className="h-3.5 w-3.5" />
                               Edit
@@ -627,34 +656,34 @@ export function ProjectDetailPage() {
 
                             {clip.status === 'ready' && (
                               <>
-                                {clip.output_path_subtitled && (
+                                {clip.output_subtitled_filename && (
                                   <Button
                                     type="button"
                                     variant="secondary"
                                     size="sm"
-                                    onClick={() => void handleDownloadOne(clip.id, 'subtitled')}
+                                    onClick={() => handleDownloadOne(clip.id, 'subtitled')}
                                   >
                                     <Download className="h-3.5 w-3.5" />
                                     MP4 (Subtitles)
                                   </Button>
                                 )}
-                                {clip.output_path_clean && (
+                                {clip.output_clean_filename && (
                                   <Button
                                     type="button"
                                     variant="secondary"
                                     size="sm"
-                                    onClick={() => void handleDownloadOne(clip.id, 'clean')}
+                                    onClick={() => handleDownloadOne(clip.id, 'clean')}
                                   >
                                     <Download className="h-3.5 w-3.5" />
                                     MP4 (No Subtitles)
                                   </Button>
                                 )}
-                                {clip.output_srt_path && (
+                                {clip.output_srt_filename && (
                                   <Button
                                     type="button"
                                     variant="ghost"
                                     size="sm"
-                                    onClick={() => void handleDownloadOne(clip.id, 'srt')}
+                                    onClick={() => handleDownloadOne(clip.id, 'srt')}
                                   >
                                     SRT
                                   </Button>
@@ -674,17 +703,15 @@ export function ProjectDetailPage() {
       )}
 
       <ClipEditorDialog
+        jobId={job.id}
         clip={editingClip}
-        sourceVideoUrl={project.source_video_url || null}
-        sourceDuration={project.duration_seconds || 0}
+        sourceVideoUrl={job.source_video_url}
+        sourceDuration={job.duration_seconds || 0}
         open={editingClip !== null}
         onOpenChange={(open) => {
-          if (!open) setEditingClip(null);
+          if (!open) setEditingClipId(null);
         }}
-        onClipUpdated={(updated) => {
-          setClips((prev) => prev.map((c) => (c.id === updated.id ? { ...c, ...updated } : c)));
-          setEditingClip((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev));
-        }}
+        onClipUpdated={updateClipInState}
       />
     </div>
   );

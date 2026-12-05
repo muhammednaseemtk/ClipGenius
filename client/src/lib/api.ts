@@ -1,16 +1,15 @@
-import { getSupabaseClient } from './supabase';
 import type {
   AspectRatio,
   ClipItem,
   ExportResolution,
   HealthResponse,
-  ProjectItem,
+  LocalPreferences,
   SubtitleCue,
-  TranscriptItem,
-  UserSettings,
+  VideoJobItem,
 } from '../types/api';
 
 const API_BASE = ((import.meta.env.VITE_API_URL as string | undefined) || '').replace(/\/$/, '');
+const PREFS_KEY = 'clip-studio-prefs-v1';
 
 export class ApiError extends Error {
   constructor(
@@ -24,27 +23,82 @@ export class ApiError extends Error {
   }
 }
 
-async function getAccessToken(): Promise<string> {
-  const sb = getSupabaseClient();
-  if (!sb) {
-    throw new ApiError(503, 'MISSING_SUPABASE_CLIENT', 'Supabase frontend environment variables are not configured.');
-  }
-  const { data } = await sb.auth.getSession();
-  const token = data.session?.access_token;
-  if (!token) {
-    throw new ApiError(401, 'UNAUTHORIZED', 'Please sign in to continue.');
-  }
-  return token;
+export function resolveApiUrl(path: string | null | undefined): string | null {
+  if (!path) return null;
+  if (/^https?:\/\//i.test(path)) return path;
+  return `${API_BASE}${path}`;
 }
 
-async function apiFetch<T>(path: string, init: RequestInit = {}, auth = true): Promise<T> {
+export function saveJobToken(jobId: string, token: string): void {
+  try {
+    sessionStorage.setItem(`clip_job_token_${jobId}`, token);
+    localStorage.setItem(`clip_job_token_${jobId}`, token);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getJobToken(jobId: string): string | null {
+  try {
+    return (
+      sessionStorage.getItem(`clip_job_token_${jobId}`) ||
+      localStorage.getItem(`clip_job_token_${jobId}`)
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function clearJobToken(jobId: string): void {
+  try {
+    sessionStorage.removeItem(`clip_job_token_${jobId}`);
+    localStorage.removeItem(`clip_job_token_${jobId}`);
+  } catch {
+    // ignore
+  }
+}
+
+export function getLocalPreferences(): LocalPreferences {
+  const defaults: LocalPreferences = {
+    default_aspect_ratio: '9:16',
+    default_resolution: '1080p',
+    default_captions_enabled: true,
+  };
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<LocalPreferences>;
+    return {
+      default_aspect_ratio:
+        parsed.default_aspect_ratio === '16:9' || parsed.default_aspect_ratio === '1:1'
+          ? parsed.default_aspect_ratio
+          : '9:16',
+      default_resolution: parsed.default_resolution === '720p' ? '720p' : '1080p',
+      default_captions_enabled:
+        typeof parsed.default_captions_enabled === 'boolean'
+          ? parsed.default_captions_enabled
+          : true,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveLocalPreferences(prefs: LocalPreferences): void {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore
+  }
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}, jobToken?: string | null): Promise<T> {
   const headers = new Headers(init.headers);
   if (!headers.has('Content-Type') && init.body && !(init.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
-  if (auth) {
-    const token = await getAccessToken();
-    headers.set('Authorization', `Bearer ${token}`);
+  if (jobToken) {
+    headers.set('X-Job-Token', jobToken);
   }
 
   const res = await fetch(`${API_BASE}${path}`, {
@@ -57,7 +111,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, auth = true): P
     try {
       payload = (await res.json()) as typeof payload;
     } catch {
-      // ignore non-JSON body
+      // ignore non-JSON
     }
     throw new ApiError(
       res.status,
@@ -71,56 +125,27 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, auth = true): P
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {
-  return apiFetch<HealthResponse>('/api/health', {}, false);
+  return apiFetch<HealthResponse>('/api/health');
 }
 
-export async function listProjects(): Promise<ProjectItem[]> {
-  const data = await apiFetch<{ projects: ProjectItem[] }>('/api/projects');
-  return data.projects;
-}
-
-export async function listGeneratedClips(): Promise<ClipItem[]> {
-  const data = await apiFetch<{ clips: ClipItem[] }>('/api/clips');
-  return data.clips;
-}
-
-export async function getProjectDetail(projectId: string): Promise<{
-  project: ProjectItem;
-  transcript: TranscriptItem | null;
-  clips: ClipItem[];
-}> {
-  return apiFetch(`/api/projects/${encodeURIComponent(projectId)}`);
-}
-
-export async function deleteProject(projectId: string): Promise<void> {
-  await apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { method: 'DELETE' });
-}
-
-export async function initVideoUpload(params: {
-  filename: string;
-  contentType: string;
-  sizeBytes: number;
-  title?: string;
-}): Promise<{
-  project: ProjectItem;
-  upload: { signedUrl: string; token: string; path: string };
-}> {
-  return apiFetch('/api/projects/upload-init', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  });
-}
-
-export function uploadFileWithProgress(
-  signedUrl: string,
+export function uploadVideoAndAnalyse(
   file: File,
+  options: { title?: string; prefs?: LocalPreferences },
   onProgress: (percent: number) => void,
-): Promise<void> {
+): Promise<{ job: VideoJobItem; accessToken: string }> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('PUT', signedUrl);
-    xhr.setRequestHeader('Content-Type', file.type || 'video/mp4');
-    xhr.setRequestHeader('x-upsert', 'true');
+    xhr.open('POST', `${API_BASE}/api/jobs/upload`);
+
+    const prefs = options.prefs || getLocalPreferences();
+    const formData = new FormData();
+    if (options.title?.trim()) {
+      formData.append('title', options.title.trim());
+    }
+    formData.append('default_aspect_ratio', prefs.default_aspect_ratio);
+    formData.append('default_resolution', prefs.default_resolution);
+    formData.append('default_captions_enabled', String(prefs.default_captions_enabled));
+    formData.append('video', file);
 
     xhr.upload.onprogress = (evt) => {
       if (evt.lengthComputable && evt.total > 0) {
@@ -129,33 +154,82 @@ export function uploadFileWithProgress(
     };
 
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        onProgress(100);
-        resolve();
-      } else {
-        reject(new Error(`Storage upload failed (HTTP ${xhr.status}): ${xhr.responseText || xhr.statusText}`));
+      try {
+        const parsed = JSON.parse(xhr.responseText || '{}') as {
+          job?: VideoJobItem;
+          accessToken?: string;
+          error?: { code?: string; message?: string; missing?: string[] };
+        };
+        if (xhr.status >= 200 && xhr.status < 300 && parsed.job && parsed.accessToken) {
+          saveJobToken(parsed.job.id, parsed.accessToken);
+          onProgress(100);
+          resolve({ job: parsed.job, accessToken: parsed.accessToken });
+          return;
+        }
+        reject(
+          new ApiError(
+            xhr.status,
+            parsed.error?.code || 'UPLOAD_FAILED',
+            parsed.error?.message || `Upload failed (${xhr.status})`,
+            parsed.error?.missing,
+          ),
+        );
+      } catch {
+        reject(new ApiError(xhr.status, 'UPLOAD_FAILED', `Upload failed (${xhr.status})`));
       }
     };
 
     xhr.onerror = () => reject(new Error('Network error while uploading video file.'));
-    xhr.send(file);
+    xhr.send(formData);
   });
 }
 
-export async function startProjectAnalysis(projectId: string): Promise<{ project: ProjectItem }> {
-  return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/analyze`, {
+export async function createJobFromUrl(
+  url: string,
+  title?: string,
+): Promise<{ job: VideoJobItem; accessToken: string }> {
+  const prefs = getLocalPreferences();
+  const res = await apiFetch<{ job: VideoJobItem; accessToken: string }>('/api/jobs/from-url', {
     method: 'POST',
+    body: JSON.stringify({
+      url,
+      title,
+      default_aspect_ratio: prefs.default_aspect_ratio,
+      default_resolution: prefs.default_resolution,
+      default_captions_enabled: prefs.default_captions_enabled,
+    }),
   });
+  saveJobToken(res.job.id, res.accessToken);
+  return res;
 }
 
-export async function createProjectFromUrl(url: string, title?: string): Promise<{ project: ProjectItem }> {
-  return apiFetch('/api/projects/from-url', {
-    method: 'POST',
-    body: JSON.stringify({ url, title }),
-  });
+export async function getJobDetail(jobId: string): Promise<VideoJobItem> {
+  const token = getJobToken(jobId);
+  if (!token) {
+    throw new ApiError(404, 'MISSING_TOKEN', 'Session access token not found for this browser.');
+  }
+  const res = await apiFetch<{ job: VideoJobItem }>(`/api/jobs/${encodeURIComponent(jobId)}`, {}, token);
+  return res.job;
+}
+
+export async function retryJobAnalysis(jobId: string): Promise<VideoJobItem> {
+  const token = getJobToken(jobId);
+  const res = await apiFetch<{ job: VideoJobItem }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/retry`,
+    { method: 'POST' },
+    token,
+  );
+  return res.job;
+}
+
+export async function deleteJobWorkspace(jobId: string): Promise<void> {
+  const token = getJobToken(jobId);
+  await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }, token);
+  clearJobToken(jobId);
 }
 
 export async function updateClip(
+  jobId: string,
   clipId: string,
   patch: {
     title?: string;
@@ -168,61 +242,78 @@ export async function updateClip(
     syncSubtitles?: boolean;
   },
 ): Promise<ClipItem> {
-  const data = await apiFetch<{ clip: ClipItem }>(`/api/clips/${encodeURIComponent(clipId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(patch),
-  });
+  const token = getJobToken(jobId);
+  const data = await apiFetch<{ clip: ClipItem }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(clipId)}`,
+    { method: 'PATCH', body: JSON.stringify(patch) },
+    token,
+  );
   return data.clip;
 }
 
-export async function renderSingleClip(clipId: string): Promise<ClipItem> {
-  const data = await apiFetch<{ clip: ClipItem }>(`/api/clips/${encodeURIComponent(clipId)}/render`, {
-    method: 'POST',
-  });
+export async function renderSingleClip(jobId: string, clipId: string): Promise<ClipItem> {
+  const token = getJobToken(jobId);
+  const data = await apiFetch<{ clip: ClipItem }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(clipId)}/render`,
+    { method: 'POST' },
+    token,
+  );
   return data.clip;
 }
 
-export async function renderBatchClips(params: {
-  clipIds: string[];
-  aspect_ratio?: AspectRatio;
-  resolution?: ExportResolution;
-  captions_enabled?: boolean;
-}): Promise<ClipItem[]> {
-  const data = await apiFetch<{ clips: ClipItem[] }>('/api/clips/render-batch', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  });
+export async function renderBatchClips(
+  jobId: string,
+  params: {
+    clipIds: string[];
+    aspect_ratio?: AspectRatio;
+    resolution?: ExportResolution;
+    captions_enabled?: boolean;
+  },
+): Promise<ClipItem[]> {
+  const token = getJobToken(jobId);
+  const data = await apiFetch<{ clips: ClipItem[] }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/clips/render-batch`,
+    { method: 'POST', body: JSON.stringify(params) },
+    token,
+  );
   return data.clips;
 }
 
-export async function downloadSingleClip(
+export function triggerSingleClipDownload(
+  jobId: string,
   clipId: string,
   variant: 'subtitled' | 'clean' | 'srt',
-): Promise<void> {
-  const info = await apiFetch<{ url: string; filename: string }>(
-    `/api/clips/${encodeURIComponent(clipId)}/download?variant=${variant}&mode=json`,
-  );
+  cleanup = false,
+): void {
+  const token = getJobToken(jobId);
+  if (!token) {
+    throw new Error('Session token unavailable.');
+  }
+  const url = resolveApiUrl(
+    `/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(clipId)}/download?variant=${variant}&token=${encodeURIComponent(token)}${cleanup ? '&cleanup=true' : ''}`,
+  )!;
   const link = document.createElement('a');
-  link.href = info.url;
-  link.download = info.filename;
-  link.rel = 'noopener noreferrer';
+  link.href = url;
+  link.download = '';
   document.body.appendChild(link);
   link.click();
   link.remove();
 }
 
 export async function downloadClipBundle(
+  jobId: string,
   clipIds: string[],
   variant: 'subtitled' | 'clean',
+  cleanup = false,
 ): Promise<void> {
-  const token = await getAccessToken();
-  const res = await fetch(`${API_BASE}/api/clips/download-bundle`, {
+  const token = getJobToken(jobId);
+  const res = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/download-bundle`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
+      ...(token ? { 'X-Job-Token': token } : {}),
     },
-    body: JSON.stringify({ clipIds, variant }),
+    body: JSON.stringify({ clipIds, variant, cleanup }),
   });
 
   if (!res.ok) {
@@ -248,17 +339,4 @@ export async function downloadClipBundle(
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
-}
-
-export async function fetchUserSettings(): Promise<UserSettings> {
-  const data = await apiFetch<{ settings: UserSettings }>('/api/settings');
-  return data.settings;
-}
-
-export async function saveUserSettings(patch: Partial<Omit<UserSettings, 'user_id'>>): Promise<UserSettings> {
-  const data = await apiFetch<{ settings: UserSettings }>('/api/settings', {
-    method: 'PUT',
-    body: JSON.stringify(patch),
-  });
-  return data.settings;
 }

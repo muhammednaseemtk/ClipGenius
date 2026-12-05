@@ -35,17 +35,15 @@ export function getEnv() {
     port: parseIntEnv(process.env.PORT, 4000),
     nodeEnv: process.env.NODE_ENV || 'development',
     frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
-    maxUploadBytes: parseIntEnv(process.env.MAX_UPLOAD_BYTES, 2 * 1024 * 1024 * 1024),
-    tempDir: process.env.TEMP_DIR || path.join(os.tmpdir(), 'clip-studio-worker'),
 
-    supabaseUrl: process.env.SUPABASE_URL?.trim() || '',
-    supabaseAnonKey: process.env.SUPABASE_ANON_KEY?.trim() || '',
-    supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '',
-    bucketVideos: process.env.SUPABASE_BUCKET_VIDEOS?.trim() || 'videos',
-    bucketClips: process.env.SUPABASE_BUCKET_CLIPS?.trim() || 'clips',
-    bucketThumbnails: process.env.SUPABASE_BUCKET_THUMBNAILS?.trim() || 'thumbnails',
-
-    redisUrl: process.env.REDIS_URL?.trim() || '',
+    tempDir: process.env.TEMP_DIR?.trim() || path.join(os.tmpdir(), 'clip-studio-jobs'),
+    maxUploadBytes: parseIntEnv(process.env.MAX_UPLOAD_BYTES, 500 * 1024 * 1024),
+    maxVideoDurationSeconds: parseIntEnv(process.env.MAX_VIDEO_DURATION_SECONDS, 3600),
+    maxConcurrentAnalyses: parseIntEnv(process.env.MAX_CONCURRENT_ANALYSES, 2),
+    maxConcurrentRenders: parseIntEnv(process.env.MAX_CONCURRENT_RENDERS, 2),
+    jobTtlMs: parseIntEnv(process.env.JOB_TTL_MS, 60 * 60 * 1000),
+    postDownloadTtlMs: parseIntEnv(process.env.POST_DOWNLOAD_TTL_MS, 10 * 60 * 1000),
+    failedJobTtlMs: parseIntEnv(process.env.FAILED_JOB_TTL_MS, 15 * 60 * 1000),
 
     aiProvider,
     openaiApiKey: process.env.OPENAI_API_KEY?.trim() || '',
@@ -53,7 +51,7 @@ export function getEnv() {
     openaiChatModel: process.env.OPENAI_CHAT_MODEL?.trim() || 'gpt-4o-mini',
 
     geminiApiKey: process.env.GEMINI_API_KEY?.trim() || '',
-    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash',
+    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite',
 
     groqApiKey: process.env.GROQ_API_KEY?.trim() || '',
     groqTranscriptionModel:
@@ -70,14 +68,6 @@ export function getEnv() {
 
 export function getMissingConfiguration() {
   const env = getEnv();
-  const missingSupabase: string[] = [];
-  if (!env.supabaseUrl) missingSupabase.push('SUPABASE_URL');
-  if (!env.supabaseAnonKey) missingSupabase.push('SUPABASE_ANON_KEY');
-  if (!env.supabaseServiceRoleKey) missingSupabase.push('SUPABASE_SERVICE_ROLE_KEY');
-
-  const missingRedis: string[] = [];
-  if (!env.redisUrl) missingRedis.push('REDIS_URL');
-
   const missingAi: string[] = [];
   if (env.aiProvider === 'openai' && !env.openaiApiKey) {
     missingAi.push('OPENAI_API_KEY');
@@ -88,12 +78,8 @@ export function getMissingConfiguration() {
   }
 
   return {
-    supabaseConfigured: missingSupabase.length === 0,
-    redisConfigured: missingRedis.length === 0,
     aiConfigured: missingAi.length === 0,
     aiProvider: env.aiProvider,
-    missingSupabase,
-    missingRedis,
     missingAi,
   };
 }

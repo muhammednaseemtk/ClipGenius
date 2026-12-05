@@ -1,14 +1,17 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, XCircle } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Label } from '@/components/ui/label';
 import { Select } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
-import { fetchHealth, fetchUserSettings, saveUserSettings } from '@/lib/api';
+import {
+  fetchHealth,
+  getLocalPreferences,
+  saveLocalPreferences,
+} from '@/lib/api';
+import { formatBytes, formatDuration } from '@/lib/utils';
 import type { AspectRatio, ExportResolution, HealthResponse } from '@/types/api';
 
 function StatusPill({ ok, label }: { ok: boolean; label: string }) {
@@ -21,15 +24,12 @@ function StatusPill({ ok, label }: { ok: boolean; label: string }) {
 }
 
 export function SettingsPage() {
-  const { user } = useAuth();
   const { theme, setTheme } = useTheme();
+  const initial = getLocalPreferences();
 
-  const [aspectRatio, setAspectRatio] = useState<AspectRatio>('9:16');
-  const [resolution, setResolution] = useState<ExportResolution>('1080p');
-  const [captionsEnabled, setCaptionsEnabled] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [savedNotice, setSavedNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [aspectRatio, setAspectRatio] = useState<AspectRatio>(initial.default_aspect_ratio);
+  const [resolution, setResolution] = useState<ExportResolution>(initial.default_resolution);
+  const [captionsEnabled, setCaptionsEnabled] = useState(initial.default_captions_enabled);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
@@ -37,54 +37,32 @@ export function SettingsPage() {
   useEffect(() => {
     fetchHealth()
       .then(setHealth)
-      .catch((err) => setHealthError(err instanceof Error ? err.message : 'Unable to reach backend API.'));
+      .catch((err) =>
+        setHealthError(err instanceof Error ? err.message : 'Unable to reach backend API.'),
+      );
+  }, []);
 
-    if (user) {
-      fetchUserSettings()
-        .then((s) => {
-          setAspectRatio(s.default_aspect_ratio);
-          setResolution(s.default_resolution);
-          setCaptionsEnabled(s.default_captions_enabled);
-          setTheme(s.theme);
-        })
-        .catch(() => {});
-    }
-  }, [user, setTheme]);
-
-  const handleSave = async () => {
-    if (!user) return;
-    setSaving(true);
-    setError(null);
-    setSavedNotice(null);
-    try {
-      await saveUserSettings({
-        default_aspect_ratio: aspectRatio,
-        default_resolution: resolution,
-        default_captions_enabled: captionsEnabled,
-        theme,
-      });
-      setSavedNotice('Settings saved.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save settings.');
-    } finally {
-      setSaving(false);
-    }
-  };
+  useEffect(() => {
+    saveLocalPreferences({
+      default_aspect_ratio: aspectRatio,
+      default_resolution: resolution,
+      default_captions_enabled: captionsEnabled,
+    });
+  }, [aspectRatio, resolution, captionsEnabled]);
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 space-y-6">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
         <p className="text-xs text-muted-foreground">
-          Default clip export preferences and backend service diagnostics.
+          Browser export defaults and backend processing status.
         </p>
       </div>
 
-      {/* Export & Appearance Preferences */}
       <Card>
         <CardHeader>
           <CardTitle>Default Export & Appearance</CardTitle>
-          <CardDescription>Applied automatically to newly detected clips.</CardDescription>
+          <CardDescription>Stored locally in your browser and applied to new clips.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid gap-4 sm:grid-cols-2">
@@ -134,29 +112,13 @@ export function SettingsPage() {
               onCheckedChange={(checked) => setTheme(checked ? 'dark' : 'light')}
             />
           </div>
-
-          {error && <p className="text-xs text-destructive">{error}</p>}
-          {savedNotice && <p className="text-xs text-emerald-700 dark:text-emerald-400">{savedNotice}</p>}
-
-          {user ? (
-            <div className="flex justify-end">
-              <Button type="button" size="sm" disabled={saving} onClick={() => void handleSave()}>
-                {saving ? 'Saving...' : 'Save Preferences'}
-              </Button>
-            </div>
-          ) : (
-            <p className="text-xs text-muted-foreground">
-              Sign in to persist default export settings to your profile.
-            </p>
-          )}
         </CardContent>
       </Card>
 
-      {/* Live Backend Service Status */}
       <Card>
         <CardHeader>
           <CardTitle>Backend & Processing Status</CardTitle>
-          <CardDescription>Live verification of required services and environment configuration.</CardDescription>
+          <CardDescription>Live verification of FFmpeg, AI configuration, and temporary storage limits.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-3 text-xs">
           {healthError ? (
@@ -187,48 +149,6 @@ export function SettingsPage() {
 
               <div className="flex items-center justify-between p-3">
                 <div>
-                  <p className="font-medium">Supabase (Auth, PostgreSQL, Storage)</p>
-                  <p className="text-muted-foreground">
-                    {health.services.supabase.error
-                      ? health.services.supabase.error
-                      : 'Database and storage accessible'}
-                  </p>
-                </div>
-                <StatusPill
-                  ok={health.services.supabase.configured && health.services.supabase.connected}
-                  label={
-                    health.services.supabase.connected
-                      ? 'Connected'
-                      : health.services.supabase.configured
-                        ? 'Error'
-                        : 'Missing env'
-                  }
-                />
-              </div>
-
-              <div className="flex items-center justify-between p-3">
-                <div>
-                  <p className="font-medium">Redis / BullMQ Queue</p>
-                  <p className="text-muted-foreground">
-                    {health.services.redis.error
-                      ? health.services.redis.error
-                      : 'Background job queue connected'}
-                  </p>
-                </div>
-                <StatusPill
-                  ok={health.services.redis.configured && health.services.redis.connected}
-                  label={
-                    health.services.redis.connected
-                      ? 'Connected'
-                      : health.services.redis.configured
-                        ? 'Offline'
-                        : 'Missing env'
-                  }
-                />
-              </div>
-
-              <div className="flex items-center justify-between p-3">
-                <div>
                   <p className="font-medium">AI Transcription & Hook Detection ({health.services.ai.provider})</p>
                   <p className="text-muted-foreground">
                     {health.services.ai.configured
@@ -240,6 +160,18 @@ export function SettingsPage() {
                   ok={health.services.ai.configured}
                   label={health.services.ai.configured ? 'Configured' : 'Missing key'}
                 />
+              </div>
+
+              <div className="flex items-center justify-between p-3">
+                <div>
+                  <p className="font-medium">Temporary Storage & Queue Limits</p>
+                  <p className="text-muted-foreground">
+                    Max {formatBytes(health.limits.maxUploadBytes)} · Max {formatDuration(health.limits.maxVideoDurationSeconds)} · Expires after {Math.round(health.limits.jobTtlMs / 60000)}m (or {Math.round(health.limits.postDownloadTtlMs / 60000)}m after download)
+                  </p>
+                </div>
+                <Badge variant="outline" className="font-mono">
+                  {health.services.queue.analysis.running + health.services.queue.render.running} active
+                </Badge>
               </div>
             </div>
           )}

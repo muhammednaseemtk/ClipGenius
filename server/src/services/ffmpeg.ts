@@ -156,6 +156,16 @@ function parseFps(rateStr: string | undefined): number {
   return Number.isFinite(single) && single > 0 ? Number(single.toFixed(3)) : 30;
 }
 
+function parseDurationTag(raw: string | undefined): number {
+  if (!raw) return 0;
+  const match = /^(\d+):(\d+):(\d+(?:\.\d+)?)$/.exec(raw.trim());
+  if (!match) return 0;
+  const hrs = Number(match[1]);
+  const mins = Number(match[2]);
+  const secs = Number(match[3]);
+  return hrs * 3600 + mins * 60 + secs;
+}
+
 export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
   if (!fs.existsSync(filePath)) {
     throw new Error(`Video file not found: ${filePath}`);
@@ -184,6 +194,7 @@ export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
       avg_frame_rate?: string;
       r_frame_rate?: string;
       duration?: string;
+      tags?: Record<string, string | undefined>;
     }>;
     format?: {
       duration?: string;
@@ -200,8 +211,11 @@ export async function probeVideo(filePath: string): Promise<VideoProbeInfo> {
     throw new Error('File does not contain a valid video stream.');
   }
 
+  const tagDuration = parseDurationTag(
+    videoStream.tags?.DURATION || videoStream.tags?.duration,
+  );
   const durationSeconds = Number(
-    parsed.format?.duration || videoStream.duration || 0,
+    parsed.format?.duration || videoStream.duration || tagDuration || 0,
   );
   if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
     throw new Error('Could not determine a valid video duration.');

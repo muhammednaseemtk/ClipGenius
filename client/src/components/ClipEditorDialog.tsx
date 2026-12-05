@@ -11,11 +11,12 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { renderSingleClip, updateClip } from '@/lib/api';
+import { renderSingleClip, resolveApiUrl, updateClip } from '@/lib/api';
 import { cn, formatTimestamp } from '@/lib/utils';
 import type { AspectRatio, ClipItem, ExportResolution, SubtitleCue } from '@/types/api';
 
 interface ClipEditorDialogProps {
+  jobId: string;
   clip: ClipItem | null;
   sourceVideoUrl: string | null;
   sourceDuration: number;
@@ -25,6 +26,7 @@ interface ClipEditorDialogProps {
 }
 
 export function ClipEditorDialog({
+  jobId,
   clip,
   sourceVideoUrl,
   sourceDuration,
@@ -47,6 +49,8 @@ export function ClipEditorDialog({
   const [rendering, setRendering] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const clipId = clip?.id ?? null;
+
   useEffect(() => {
     if (!clip) return;
     setTitle(clip.title);
@@ -64,12 +68,18 @@ export function ClipEditorDialog({
     );
     setPreviewMode(hasRendered ? 'rendered' : 'source');
     setCurrentPlayhead(clip.start_time);
-  }, [clip]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clipId, open]);
+
+  const resolvedSourceUrl = resolveApiUrl(sourceVideoUrl);
 
   const renderedUrl = useMemo(() => {
     if (!clip) return null;
-    if (captionsEnabled && clip.subtitled_video_url) return clip.subtitled_video_url;
-    return clip.clean_video_url || clip.subtitled_video_url || null;
+    const raw =
+      captionsEnabled && clip.subtitled_video_url
+        ? clip.subtitled_video_url
+        : clip.clean_video_url || clip.subtitled_video_url || null;
+    return resolveApiUrl(raw);
   }, [clip, captionsEnabled]);
 
   const activeCaptionText = useMemo(() => {
@@ -150,7 +160,7 @@ export function ClipEditorDialog({
     else setSaving(true);
 
     try {
-      const updated = await updateClip(clip.id, {
+      const updated = await updateClip(jobId, clip.id, {
         title: title.trim(),
         start_time: startTime,
         end_time: endTime,
@@ -163,7 +173,7 @@ export function ClipEditorDialog({
 
       let finalClip = updated;
       if (triggerRender) {
-        finalClip = await renderSingleClip(updated.id);
+        finalClip = await renderSingleClip(jobId, updated.id);
       }
 
       onClipUpdated(finalClip);
@@ -229,7 +239,6 @@ export function ClipEditorDialog({
         )}
 
         <div className="grid gap-6 md:grid-cols-[320px_1fr]">
-          {/* Left: Minimal Video Preview */}
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
               <div className="inline-flex rounded-md border bg-muted p-0.5 text-xs">
@@ -269,12 +278,12 @@ export function ClipEditorDialog({
                   controls
                   className={cn('rounded-sm bg-black object-contain', previewFrameClass)}
                 />
-              ) : sourceVideoUrl ? (
+              ) : resolvedSourceUrl ? (
                 <div className={cn('relative overflow-hidden rounded-sm bg-black', previewFrameClass)}>
                   <video
                     ref={videoRef}
-                    key={`source-${sourceVideoUrl}`}
-                    src={sourceVideoUrl}
+                    key={`source-${resolvedSourceUrl}`}
+                    src={resolvedSourceUrl}
                     controls
                     onTimeUpdate={handleTimeUpdate}
                     onLoadedMetadata={() => {
@@ -295,7 +304,7 @@ export function ClipEditorDialog({
               )}
             </div>
 
-            {previewMode === 'source' && sourceVideoUrl && (
+            {previewMode === 'source' && resolvedSourceUrl && (
               <Button type="button" variant="outline" size="sm" onClick={handlePreviewSegment}>
                 <Play className="h-3.5 w-3.5" />
                 Play Selected Segment ({formatTimestamp(startTime)} – {formatTimestamp(endTime)})
@@ -303,7 +312,6 @@ export function ClipEditorDialog({
             )}
           </div>
 
-          {/* Right: Trim, Export Settings & Subtitle Cues */}
           <div className="flex flex-col gap-4">
             <div className="space-y-1.5">
               <Label htmlFor="clip-title">Clip Title</Label>
@@ -433,7 +441,6 @@ export function ClipEditorDialog({
               </div>
             </div>
 
-            {/* Subtitle Cue Editor */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <Label>Subtitles ({subtitles.length} cues, relative seconds)</Label>
