@@ -32,7 +32,7 @@ export function getEnv() {
     aiProviderRaw === 'gemini' || aiProviderRaw === 'groq' ? aiProviderRaw : 'openai';
 
   return {
-    port: parseIntEnv(process.env.PORT, 4000) || 4000,
+    port: parseIntEnv(process.env.PORT, 3001) || 3001,
     nodeEnv: process.env.NODE_ENV || 'development',
     frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
 
