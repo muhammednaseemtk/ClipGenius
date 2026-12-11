@@ -499,3 +499,25 @@ export async function renderClip(options: RenderClipOptions): Promise<void> {
 
   if (onProgress) onProgress(100);
 }
+
+export async function detectSceneChanges(inputPath: string): Promise<number[]> {
+  const ffmpegBin = resolveFfmpegPath();
+  const res = await runBinary(ffmpegBin, [
+    '-i',
+    inputPath,
+    '-vf',
+    "select='gt(scene,0.3)',showinfo",
+    '-f',
+    'null',
+    '-',
+  ]);
+  const times: number[] = [0];
+  for (const line of (res.stderr + res.stdout).split(/\r?\n/)) {
+    const m = /pts_time:\s*([0-9.]+)/.exec(line);
+    if (m) {
+      const t = Number(m[1]);
+      if (Number.isFinite(t) && t > 0) times.push(t);
+    }
+  }
+  return Array.from(new Set(times)).sort((a, b) => a - b);
+}

@@ -8,7 +8,7 @@ import {
   transcribeAudioChunks,
 } from './ai.js';
 import {
-  extractAudioChunks,
+  detectSceneChanges,
   extractThumbnail,
   getTargetDimensions,
   probeVideo,
@@ -144,19 +144,13 @@ async function runAnalysisTask(jobId: string): Promise<void> {
     setJobProgress(jobId, 'probing', 30, 'Inspecting video metadata with FFprobe...');
     const probe = await probeVideo(sourcePath);
 
-    if (probe.durationSeconds > env.maxVideoDurationSeconds) {
+    if (probe.durationSeconds > env.maxVideoDurationSeconds && env.maxVideoDurationSeconds > 0) {
       removeFileQuietly(sourcePath);
       workspaceStore.updateJob(jobId, (j) => {
         j.source_filename = null;
       });
       throw new UnrecoverableTaskError(
         `Video duration (${Math.round(probe.durationSeconds)}s) exceeds the maximum allowed limit of ${env.maxVideoDurationSeconds}s.`,
-      );
-    }
-
-    if (!probe.hasAudio) {
-      throw new UnrecoverableTaskError(
-        'This video has no audio track. Speech transcription requires audio.',
       );
     }
 
@@ -178,30 +172,40 @@ async function runAnalysisTask(jobId: string): Promise<void> {
       j.thumbnail_filename = projectThumbFilename;
     });
 
-    setJobProgress(jobId, 'extracting_audio', 40, 'Extracting audio for speech transcription...');
-    const chunks = await extractAudioChunks(sourcePath, audioDir);
-
-    setJobProgress(jobId, 'transcribing', 55, 'Transcribing complete speech with AI...');
-    const transcription = await transcribeAudioChunks(chunks);
-
-    if (!transcription.fullText || transcription.segments.length === 0) {
-      throw new UnrecoverableTaskError('No intelligible spoken speech was detected in this video.');
+    setJobProgress(jobId, 'analyzing', 55, 'Detecting scenes with FFmpeg...');
+    const boundaries = await detectSceneChanges(sourcePath);
+    const segments: { start: number; end: number }[] = [];
+    for (let i = 0; i < boundaries.length; i++) {
+      const start = boundaries[i]!;
+      const end = i + 1 < boundaries.length ? boundaries[i + 1]! : probe.durationSeconds;
+      if (end - start >= 8) segments.push({ start, end });
     }
-
-    workspaceStore.updateJob(jobId, (j) => {
-      j.transcript = {
-        language: transcription.language,
-        provider: transcription.provider,
-        fullText: transcription.fullText,
-        segments: transcription.segments,
-      };
-    });
-
-    setJobProgress(jobId, 'analyzing', 78, 'Detecting strongest hooks and key moments...');
-    const detected = await detectHooksFromTranscript(
-      transcription.segments,
-      probe.durationSeconds,
-    );
+    const durations = [15, 30, 45, 60];
+    const detected: { title: string; description: string; hook_explanation: string; category: string; score: number; start_time: number; end_time: number }[] = [];
+    for (const seg of segments) {
+      for (const d of durations) {
+        if (seg.end - seg.start >= d) {
+          const end = Math.min(seg.start + d, probe.durationSeconds);
+          detected.push({
+            title: `Clip ${detected.length + 1}`,
+            description: 'Auto-detected scene segment',
+            hook_explanation: 'Technical activity segment',
+            category: 'scene',
+            score: Math.round((seg.end - seg.start) * 10 + d),
+            start_time: seg.start,
+            end_time: end,
+          });
+        }
+      }
+    }
+    // dedupe overlaps
+    const filtered: typeof detected = [];
+    for (const c of detected.sort((a,b)=>b.score-a.score)) {
+      if (!filtered.some(f => Math.abs(f.start_time - c.start_time) < 5 && Math.abs(f.end_time - c.end_time) < 5)) {
+        filtered.push(c);
+      }
+      if (filtered.length >= 20) break;
+    }
 
     const currentJob = workspaceStore.getJob(jobId);
     if (!currentJob) {
@@ -229,11 +233,7 @@ async function runAnalysisTask(jobId: string): Promise<void> {
 
       await extractThumbnail(sourcePath, thumbTs, thumbLocal);
 
-      const subtitles = buildClipSubtitlesFromTranscript(
-        transcription.segments,
-        item.start_time,
-        item.end_time,
-      );
+      const subtitles: any[] = [];
 
       newClips.push({
         id: clipId,
