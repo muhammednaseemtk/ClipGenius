@@ -22,6 +22,8 @@ export type ClipCategory =
   | 'reaction'
   | 'insight';
 
+export type ClipDurationPreset = 'auto' | '15' | '30' | '45' | '60' | 'custom';
+
 export interface TranscriptWord {
   word: string;
   start: number;
@@ -99,6 +101,9 @@ export interface VideoJobRecord {
   default_aspect_ratio: AspectRatio;
   default_resolution: ExportResolution;
   default_captions_enabled: boolean;
+  clip_duration_preset: ClipDurationPreset;
+  custom_duration_seconds: number | null;
+  auto_render: boolean;
   transcript: TranscriptData | null;
   clips: ClipItemRecord[];
   created_at: number;

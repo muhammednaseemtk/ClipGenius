@@ -21,9 +21,9 @@ for (const candidate of [
 export type AIProviderName = 'openai' | 'gemini' | 'groq';
 
 function parseIntEnv(value: string | undefined, fallback: number): number {
-  if (!value) return fallback;
+  if (value === undefined || value.trim() === '') return fallback;
   const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 export function getEnv() {
@@ -32,18 +32,30 @@ export function getEnv() {
     aiProviderRaw === 'gemini' || aiProviderRaw === 'groq' ? aiProviderRaw : 'openai';
 
   return {
-    port: parseIntEnv(process.env.PORT, 4000),
+    port: parseIntEnv(process.env.PORT, 4000) || 4000,
     nodeEnv: process.env.NODE_ENV || 'development',
     frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
 
     tempDir: process.env.TEMP_DIR?.trim() || path.join(os.tmpdir(), 'clip-studio-jobs'),
-    maxUploadBytes: parseIntEnv(process.env.MAX_UPLOAD_BYTES, 500 * 1024 * 1024),
-    maxVideoDurationSeconds: parseIntEnv(process.env.MAX_VIDEO_DURATION_SECONDS, 3600),
-    maxConcurrentAnalyses: parseIntEnv(process.env.MAX_CONCURRENT_ANALYSES, 2),
-    maxConcurrentRenders: parseIntEnv(process.env.MAX_CONCURRENT_RENDERS, 2),
-    jobTtlMs: parseIntEnv(process.env.JOB_TTL_MS, 60 * 60 * 1000),
-    postDownloadTtlMs: parseIntEnv(process.env.POST_DOWNLOAD_TTL_MS, 10 * 60 * 1000),
-    failedJobTtlMs: parseIntEnv(process.env.FAILED_JOB_TTL_MS, 15 * 60 * 1000),
+    // 0 means no artificial cap beyond available disk space
+    maxUploadBytes: parseIntEnv(process.env.MAX_UPLOAD_BYTES, 4 * 1024 * 1024 * 1024),
+    // 0 means no artificial short duration cutoff
+    maxVideoDurationSeconds: parseIntEnv(process.env.MAX_VIDEO_DURATION_SECONDS, 0),
+    maxConcurrentAnalyses: Math.max(1, parseIntEnv(process.env.MAX_CONCURRENT_ANALYSES, 2)),
+    maxConcurrentRenders: Math.max(1, parseIntEnv(process.env.MAX_CONCURRENT_RENDERS, 2)),
+    ffmpegThreads: parseIntEnv(
+      process.env.FFMPEG_THREADS,
+      Math.min(4, Math.max(1, Math.floor(os.cpus().length / 2))),
+    ),
+    minFreeDiskBytes: parseIntEnv(process.env.MIN_FREE_DISK_BYTES, 512 * 1024 * 1024),
+    lowMemoryThresholdBytes: parseIntEnv(
+      process.env.LOW_MEMORY_THRESHOLD_BYTES,
+      512 * 1024 * 1024,
+    ),
+    criticalMemoryBytes: parseIntEnv(process.env.CRITICAL_MEMORY_BYTES, 128 * 1024 * 1024),
+    jobTtlMs: parseIntEnv(process.env.JOB_TTL_MS, 2 * 60 * 60 * 1000),
+    postDownloadTtlMs: parseIntEnv(process.env.POST_DOWNLOAD_TTL_MS, 15 * 60 * 1000),
+    failedJobTtlMs: parseIntEnv(process.env.FAILED_JOB_TTL_MS, 20 * 60 * 1000),
 
     aiProvider,
     openaiApiKey: process.env.OPENAI_API_KEY?.trim() || '',

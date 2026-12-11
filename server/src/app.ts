@@ -20,11 +20,24 @@ export function createApp() {
   );
   app.use(
     cors({
-      origin: env.frontendUrl ? env.frontendUrl.split(',').map((s) => s.trim()) : true,
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        const allowed = env.frontendUrl
+          ? env.frontendUrl.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+        if (allowed.includes(origin) || /\.vercel\.app$/i.test(origin)) {
+          return callback(null, true);
+        }
+        return callback(null, false);
+      },
       credentials: false,
     }),
   );
   app.use(express.json({ limit: '2mb' }));
+  app.use((req, _res, next) => {
+    console.log(`[request] ${req.method} ${req.originalUrl}`);
+    next();
+  });
 
   app.get('/api/health', async (_req: Request, res: Response) => {
     const cfg = getMissingConfiguration();

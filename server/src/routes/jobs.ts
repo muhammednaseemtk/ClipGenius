@@ -346,6 +346,7 @@ jobsRouter.post('/upload', async (req: Request, res: Response) => {
       accessToken: job.access_token,
     });
   } catch (err) {
+    console.error('[upload] failed', err);
     cleanupDir();
     if (!res.headersSent) {
       res.status(400).json({
