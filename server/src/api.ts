@@ -6,7 +6,7 @@ import { workspaceStore } from './services/workspaceStore.js';
 const env = getEnv();
 const app = createApp();
 
-const server = app.listen(env.port, async () => {
+const server = app.listen(env.port, '127.0.0.1', async () => {
   const cfg = getMissingConfiguration();
   const ff = await checkFfmpegCapabilities();
 
